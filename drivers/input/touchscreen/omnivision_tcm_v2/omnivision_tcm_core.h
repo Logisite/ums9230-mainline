@@ -88,7 +88,7 @@ struct ovt_tcm_board_data {
 #define TOUCH_INPUT_NAME "omnivision_tcm_v2_touch"
 #define TOUCH_INPUT_PHYS_PATH "omnivision_tcm_v2/touch_input"
 
-#define WAKEUP_GESTURE 1
+#define WAKEUP_GESTURE 0
 
 #define SPEED_UP_RESUME 1
 
@@ -504,6 +504,7 @@ struct ovt_tcm_hcd {
 	bool in_suspend;
 	bool aod_gesture_flag;
 	bool irq_enabled;
+	bool irq_freed;
 	bool in_hdl_mode;
 	bool is_detected;
 	bool wakeup_gesture_enabled;

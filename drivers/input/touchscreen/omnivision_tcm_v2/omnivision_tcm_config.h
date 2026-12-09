@@ -41,7 +41,7 @@
 #define BUILD_AS_KO_MODULE   1
 
 /* Wake-up gesture / AOD support */
-#define AOD_GESTURE_SUPPORT (1)
+#define AOD_GESTURE_SUPPORT (0)
 
 //#define CONFIG_OVT_CHARGER_DETECT
 //#define CONFIG_OVT_EARJACK_DETECT

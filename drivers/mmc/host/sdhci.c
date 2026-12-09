@@ -1650,16 +1650,52 @@ static void sdhci_finish_data(struct sdhci_host *host)
 	__sdhci_finish_data(host, false);
 }
 
+/* KL4 bring-up instrumentation (temporary): bounded register tracing. */
+static int sdhci_kl4_cmd_cnt[4];
+static int sdhci_kl4_irq_cnt[4];
+
+static void sdhci_kl4_dbg(struct sdhci_host *host, const char *tag)
+{
+	int idx = host->mmc->index;
+
+	if (idx < 0 || idx >= 4)
+		return;
+	pr_debug("MMCDBG %s idx=%d ps=%08x clk=%04x pwr=%02x hc=%02x hc2=%04x int=%08x cmd=%04x caps=%08x bs=%04x bc=%04x tm=%04x arg=%08x\n",
+	       tag, idx,
+	       sdhci_readl(host, SDHCI_PRESENT_STATE),
+	       sdhci_readw(host, SDHCI_CLOCK_CONTROL),
+	       sdhci_readb(host, SDHCI_POWER_CONTROL),
+	       sdhci_readb(host, SDHCI_HOST_CONTROL),
+	       sdhci_readw(host, SDHCI_HOST_CONTROL2),
+	       sdhci_readl(host, SDHCI_INT_STATUS),
+	       sdhci_readw(host, SDHCI_COMMAND),
+	       sdhci_readl(host, SDHCI_CAPABILITIES),
+	       sdhci_readw(host, SDHCI_BLOCK_SIZE),
+	       sdhci_readw(host, SDHCI_BLOCK_COUNT),
+	       sdhci_readw(host, SDHCI_TRANSFER_MODE),
+	       sdhci_readl(host, SDHCI_ARGUMENT));
+}
+
 static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 {
 	int flags;
 	u32 mask;
 	unsigned long timeout;
+	int dbg_idx = host->mmc->index;
+	bool dbg = dbg_idx >= 0 && dbg_idx < 4 &&
+		   sdhci_kl4_cmd_cnt[dbg_idx] < 20;
 
 	WARN_ON(host->cmd);
 
 	/* Initially, a command has no error */
 	cmd->error = 0;
+
+	if (dbg) {
+		sdhci_kl4_cmd_cnt[dbg_idx]++;
+		pr_debug("MMCDBG cmd-before idx=%d op=%u arg=%08x\n",
+		       dbg_idx, cmd->opcode, cmd->arg);
+		sdhci_kl4_dbg(host, "regs");
+	}
 
 	if ((host->quirks2 & SDHCI_QUIRK2_STOP_WITH_TC) &&
 	    cmd->opcode == MMC_STOP_TRANSMISSION)
@@ -1737,6 +1773,11 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 		sdhci_external_dma_pre_transfer(host, cmd);
 
 	sdhci_writew(host, SDHCI_MAKE_CMD(cmd->opcode, flags), SDHCI_COMMAND);
+
+	if (dbg) {
+		pr_debug("MMCDBG cmd-after idx=%d op=%u\n", dbg_idx, cmd->opcode);
+		sdhci_kl4_dbg(host, "regs");
+	}
 
 	return true;
 }
@@ -3320,10 +3361,9 @@ static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p)
 		 */
 		if (host->pending_reset)
 			return;
-		pr_err("%s: Got command interrupt 0x%08x even though no command operation was in progress.\n",
-		       mmc_hostname(host->mmc), (unsigned)intmask);
+		pr_debug("%s: Got command interrupt 0x%08x even though no command operation was in progress.\n",
+			 mmc_hostname(host->mmc), (unsigned)intmask);
 		sdhci_err_stats_inc(host, UNEXPECTED_IRQ);
-		sdhci_dumpregs(host);
 		return;
 	}
 
@@ -3573,6 +3613,13 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
 	if (!intmask || intmask == 0xffffffff) {
 		result = IRQ_NONE;
 		goto out;
+	}
+
+	if (host->mmc->index >= 0 && host->mmc->index < 4 &&
+	    sdhci_kl4_irq_cnt[host->mmc->index] < 20) {
+		sdhci_kl4_irq_cnt[host->mmc->index]++;
+		pr_debug("MMCDBG irq idx=%d int=%08x\n",
+		       host->mmc->index, intmask);
 	}
 
 	do {

@@ -117,7 +117,7 @@ static int sprd_gnss_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 		case SPRD_MSG_RX_HEADER:
 			xlen = sizeof(struct sprd_msg_hdr) - priv->rx_pos;
 			memcpy((u8 *)&priv->rx_hdr + priv->rx_pos,
-			       buf, min(xlen, len));
+			       buf, min(xlen, (unsigned int)len));
 
 			if (xlen > len) {
 				priv->rx_pos += len;
@@ -137,7 +137,7 @@ static int sprd_gnss_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 			xlen = be16_to_cpu(priv->rx_hdr.length) - priv->rx_pos;
 
 			if (be16_to_cpu(priv->rx_hdr.type) == SPRD_GNSS_EVT_NMEA)
-				gnss_insert_raw(gdev, buf, min(xlen, len));
+				gnss_insert_raw(gdev, buf, min(xlen, (unsigned int)len));
 
 			if (xlen > len) {
 				priv->rx_pos += len;

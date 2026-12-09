@@ -274,6 +274,11 @@ static void sprd_isp_ctx_unregister(struct sprd_isp *isp, int ctx_id)
 	media_entity_cleanup(&ctx->sd.entity);
 }
 
+static const char * const sprd_isp_irq_names[SPRD_ISP_NUM_IRQS] = {
+	"sprd-isp-ch0",
+	"sprd-isp-ch1",
+};
+
 static int sprd_isp_probe(struct platform_device *pdev)
 {
 	struct sprd_isp *isp;
@@ -297,17 +302,13 @@ static int sprd_isp_probe(struct platform_device *pdev)
 		return PTR_ERR(isp->base);
 
 	for (i = 0; i < SPRD_ISP_NUM_IRQS; i++) {
-		char name[32];
-
 		isp->irq[i] = platform_get_irq(pdev, i);
 		if (isp->irq[i] <= 0)
 			return -EINVAL;
 
-		snprintf(name, sizeof(name), "sprd-isp-ch%d", i);
-
 		ret = devm_request_irq(&pdev->dev, isp->irq[i],
 				       isp->hw->handle_irq,
-				       0, name, isp);
+				       0, sprd_isp_irq_names[i], isp);
 		if (ret) {
 			dev_err(&pdev->dev, "failed to request irq[%d]\n", i);
 			return ret;

@@ -1705,6 +1705,16 @@ static int musb_core_init(u16 musb_type, struct musb *musb)
 		}
 		if (!(hw_ep->max_packet_sz_tx || hw_ep->max_packet_sz_rx))
 			musb_dbg(musb, "hw_ep %d not configured", i);
+
+		/* crcfix22: always report the resolved FIFO layout - shared
+		 * vs split FIFOs decide whether TX and RX can be active on
+		 * the same endpoint at once. */
+		pr_info("%s: EP%d tx=%u%s rx=%u%s%s\n", musb_driver_name, i,
+			hw_ep->max_packet_sz_tx,
+			hw_ep->tx_double_buffered ? "db" : "",
+			hw_ep->max_packet_sz_rx,
+			hw_ep->rx_double_buffered ? "db" : "",
+			hw_ep->is_shared_fifo ? " shared-fifo" : "");
 	}
 
 	return 0;

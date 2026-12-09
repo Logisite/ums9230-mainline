@@ -137,7 +137,10 @@ static void configure_channel(struct dma_channel *channel,
 
 		linklist->addr = (u32)dma_addr;
 		linklist->data_addr = 0;
-		linklist->frag_len = 32;
+		/* crcfix28: one fragment per block instead of a fixed 32
+		 * bytes - the per-transfer latency is ~104 ms regardless
+		 * of size, so measure whether fragment count drives it. */
+		linklist->frag_len = tmp_len;
 		linklist->blk_len = tmp_len;
 		linklist->list_end = tmp_len == len;
 		linklist->sp = 0;
@@ -190,6 +193,12 @@ static int dma_channel_program(struct dma_channel *channel,
 {
 	struct sprd_musb_dma_channel *musb_channel = channel->private_data;
 
+	/*
+	 * crcfix25: TX-PIO restored to DMA.  TX-PIO was only a
+	 * diagnostic (crcfix12); the CSW IN transfer showed TXCSR
+	 * underrun (0x2004) right before the RX stall, which is what a
+	 * PIO CSW racing the host IN token looks like.
+	 */
 	BUG_ON(channel->status == MUSB_DMA_STATUS_UNKNOWN ||
 		channel->status == MUSB_DMA_STATUS_BUSY);
 
@@ -253,6 +262,17 @@ static void sprd_musb_dma_complete(struct musb *musb,
 	void __iomem *mbase = musb->mregs;
 	u32 dma_addr;
 
+	/*
+	 * Only complete channels that are actually in progress.  A
+	 * LLIST interrupt for a free/aborted channel is stale: its
+	 * ADDR register reads as 0/garbage, and completing it would
+	 * hand a phantom completion to the gadget core (or re-arm a
+	 * dead channel with a stale address), wedging the endpoint
+	 * queue until the host resets the bus.
+	 */
+	if (channel->status != MUSB_DMA_STATUS_BUSY)
+		return;
+
 	dma_addr = musb_readl(mbase, MUSB_DMA_CHN_ADDR(musb_channel->idx));
 
 	/* Incomplete transfers are not possible when transmitting */
@@ -268,12 +288,19 @@ static void sprd_musb_dma_complete(struct musb *musb,
 	 * receive again.
 	 */
 	if (channel->actual_len > musb_channel->len) {
-		dev_warn(musb->controller,
-			 "unexpected dma_addr=%08x, start=%08x\n",
-			 dma_addr, musb_channel->start_addr);
-		configure_channel(channel, musb_channel->start_addr,
-				  musb_channel->len);
-		return;
+		if (!musb_channel->transmit && dma_addr <= musb_channel->len) {
+			/* Post-abort re-arm: ADDR register holds the byte
+			 * count, not an absolute pointer. Use it as-is
+			 * instead of discarding the completion. */
+			channel->actual_len = dma_addr;
+		} else {
+			dev_warn(musb->controller,
+				 "unexpected dma_addr=%08x, start=%08x\n",
+				 dma_addr, musb_channel->start_addr);
+			configure_channel(channel, musb_channel->start_addr,
+					  musb_channel->len);
+			return;
+		}
 	}
 
 	channel->status = MUSB_DMA_STATUS_FREE;
@@ -313,7 +340,9 @@ irqreturn_t sprd_musb_dma_interrupt(struct musb *musb, u32 int_hsdma)
 				musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
 			}
 
-			if (intr & CHN_LLIST_INT_MASK_STATUS) {
+			/* A cleared channel was aborted; do not complete it. */
+			if ((intr & CHN_LLIST_INT_MASK_STATUS) &&
+			    !(intr & CHN_CLEAR_INT_MASK_STATUS)) {
 				intr |= CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
 					CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR |
 					CHN_USBRX_LAST_INT_CLR;

@@ -41,6 +41,12 @@ static inline void map_dma_buffer(struct musb_request *request,
 	if (!is_dma_capable() || !musb_ep->dma)
 		return;
 
+	/* crcfix20: zero-length transfers (zero packet / empty reply
+	 * after error) must not be DMA-mapped: dma_map_single(len=0)
+	 * hits BUG_ON(!nslots) in swiotlb_find_slots. PIO handles them. */
+	if (request->request.length == 0)
+		return;
+
 	/* Check if DMA engine can handle this request.
 	 * DMA code must reject the USB request explicitly.
 	 * Default behaviour is to map the request.
@@ -555,7 +561,88 @@ static void rxstate(struct musb *musb, struct musb_request *req)
 		return;
 	}
 
-	if (musb_dma_sprd(musb) && is_buffer_mapped(req)) {
+	/* crcfix17: SPRD HSDMA only completes for a packet already in
+	 * the FIFO at program time (pktready=1 programs complete;
+	 * pktready=0 programs stall until host timeout/ESHUTDOWN).
+	 * Defer programming until the RX interrupt re-enters with
+	 * a packet waiting; still DMA, never PIO, on that path.
+	 *
+	 * crcfix21: the RX interrupt can fire just before RXPKTRDY
+	 * becomes visible (seen: entry 95 ms after arming with
+	 * csr=0800, then no further interrupt ever).  Poll briefly
+	 * for the packet instead of dropping the only interrupt we
+	 * will get for it. */
+	if (musb_dma_sprd(musb) && is_buffer_mapped(req) &&
+	    !(csr & MUSB_RXCSR_RXPKTRDY) && epnum == 3) {
+		int polls = 0;
+
+		while (polls < 200) {
+			udelay(10);
+			csr = musb_readw(epio, MUSB_RXCSR);
+			polls++;
+			if (csr & MUSB_RXCSR_RXPKTRDY)
+				break;
+		}
+		if (epnum == 3)
+			pr_warn("RXDBG rxstate poll ep=%u polls=%d csr=%04x txcsr=%04x rxcount=%u idx=%u rxmaxp=%04x intrrx=%04x intrrxe=%04x\n",
+				epnum, polls, csr,
+				musb_readw(epio, MUSB_TXCSR),
+				musb_readw(epio, MUSB_RXCOUNT),
+				musb_readb(musb->mregs, MUSB_INDEX),
+				musb_readw(epio, MUSB_RXMAXP),
+				musb_readw(musb->mregs, MUSB_INTRRX),
+				musb_readw(musb->mregs, MUSB_INTRRXE));
+		if (epnum == 3 && !(csr & MUSB_RXCSR_RXPKTRDY)) {
+			/* crcfix24: RXPKTRDY can be lost while the packet is
+			 * still sitting in the FIFO (AUTOCLEAR / status race).
+			 * Probe the FIFO directly: if it holds a CBW, recover
+			 * it via PIO and hand it to the mass-storage thread
+			 * instead of NAKing the host for 30 s.
+			 * ep3 only: never eat bytes from the ECM stream. */
+			u8 probe[31];
+			u32 magic;
+
+			musb_read_fifo(hw_ep, sizeof(probe), probe);
+			magic = *(u32 *)probe;
+			if (epnum == 3)
+				pr_warn("RXDBG fifo probe ep=%u magic=%08x\n",
+					epnum, magic);
+			if (magic == 0x43425355) {	/* "USBC" */
+				unmap_dma_buffer(req, musb);
+				memcpy(request->buf, probe, sizeof(probe));
+				request->actual = sizeof(probe);
+				/* ack the FIFO */
+				csr |= MUSB_RXCSR_P_WZC_BITS;
+				csr &= ~MUSB_RXCSR_RXPKTRDY;
+				musb_writew(epio, MUSB_RXCSR, csr);
+				pr_warn("RXDBG fifo recovered CBW ep=%u\n",
+					epnum);
+				musb_g_giveback(musb_ep, request, 0);
+				return;
+			}
+			/* crcfix30: the stall also matches a DATA-toggle
+			 * desync (device expects DATA1, host retries the CBW
+			 * as DATA0 -> every retry NAKed until bus reset).
+			 * Flush the FIFO and clear the toggle so the host's
+			 * retry is accepted; write twice for double buffering.
+			 * Use a local: P_WZC_BITS contains RXPKTRDY and must
+			 * not leak into the program path below. */
+			u16 wcsr = musb_readw(epio, MUSB_RXCSR);
+
+			wcsr &= ~(MUSB_RXCSR_AUTOCLEAR | MUSB_RXCSR_DMAMODE |
+				  MUSB_RXCSR_DMAENAB);
+			wcsr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_CLRDATATOG |
+				MUSB_RXCSR_P_WZC_BITS;
+			musb_writew(epio, MUSB_RXCSR, wcsr);
+			musb_writew(epio, MUSB_RXCSR, wcsr);
+			pr_warn("RXDBG toggle/flush ep=%u csr_after=%04x\n",
+				epnum, musb_readw(epio, MUSB_RXCSR));
+			return;
+		}
+	}
+
+	if (musb_dma_sprd(musb) && is_buffer_mapped(req) &&
+	    (csr & MUSB_RXCSR_RXPKTRDY)) {
 		struct dma_controller	*c = musb->dma_controller;
 		struct dma_channel	*channel = musb_ep->dma;
 
@@ -563,12 +650,17 @@ static void rxstate(struct musb *musb, struct musb_request *req)
 			MUSB_RXCSR_DMAENAB;
 		musb_writew(epio, MUSB_RXCSR, csr);
 
-		c->channel_program(channel,
+		if (c->channel_program(channel,
 				   musb_ep->packet_sz,
 				   0,
 				   request->dma + request->actual,
-				   request->length - request->actual);
-		return;
+				   request->length - request->actual))
+			return;
+
+		/* DMA not programmed: clear DMA bits and fall through to PIO. */
+		csr &= ~(MUSB_RXCSR_AUTOCLEAR | MUSB_RXCSR_DMAMODE |
+			 MUSB_RXCSR_DMAENAB);
+		musb_writew(epio, MUSB_RXCSR, csr);
 	}
 
 	if (is_cppi_enabled(musb) && is_buffer_mapped(req)) {
@@ -823,6 +915,7 @@ void musb_g_rx(struct musb *musb, u8 epnum)
 
 	musb_ep_select(mbase, epnum);
 
+	csr = musb_readw(epio, MUSB_RXCSR);
 	req = next_request(musb_ep);
 	if (!req)
 		return;
@@ -830,7 +923,6 @@ void musb_g_rx(struct musb *musb, u8 epnum)
 	trace_musb_req_rx(req);
 	request = &req->request;
 
-	csr = musb_readw(epio, MUSB_RXCSR);
 	dma = is_dma_capable() ? musb_ep->dma : NULL;
 
 	musb_dbg(musb, "<== %s, rxcsr %04x%s %p", musb_ep->end_point.name,
@@ -1186,6 +1278,15 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	musb_ep_select(musb->mregs, req->epnum);
 	if (req->tx) {
 		txstate(musb, req);
+	} else if (musb_dma_sprd(musb)) {
+		/* crcfix32: never flush the RX FIFO here.  A CBW packet can
+		 * be in flight: the flush write carries P_WZC bits (including
+		 * RXPKTRDY), so it ACKs the packet and then discards it while
+		 * the host believes it was delivered - the host then waits
+		 * 30 s for a CSW that will never come.  If a packet is
+		 * already waiting, run the normal RX state machine. */
+		if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY)
+			rxstate(musb, req);
 	} else {
 		csr = musb_readw(epio, MUSB_RXCSR);
 		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
@@ -1857,13 +1958,19 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb->softconnect = 0;
 	musb->gadget_driver = driver;
 
+	/*
+	 * phy_set_mode() may sleep (the sprd PHY takes a mutex), so it must
+	 * not run under musb->lock with IRQs disabled.  Configure the PHY
+	 * before taking the lock.
+	 */
+	if (!musb->xceiv && musb->phy)
+		phy_set_mode(musb->phy, PHY_MODE_USB_DEVICE);
+
 	spin_lock_irqsave(&musb->lock, flags);
 	musb->is_active = 1;
 
 	if (musb->xceiv)
 		otg_set_peripheral(musb->xceiv->otg, &musb->g);
-	else
-		phy_set_mode(musb->phy, PHY_MODE_USB_DEVICE);
 
 	musb_set_state(musb, OTG_STATE_B_IDLE);
 	spin_unlock_irqrestore(&musb->lock, flags);
@@ -1914,13 +2021,15 @@ static int musb_gadget_stop(struct usb_gadget *g)
 
 	if (musb->xceiv)
 		otg_set_peripheral(musb->xceiv->otg, NULL);
-	else
-		phy_set_mode(musb->phy, PHY_MODE_INVALID);
 
 	musb->is_active = 0;
 	musb->gadget_driver = NULL;
 	musb_platform_try_idle(musb, 0);
 	spin_unlock_irqrestore(&musb->lock, flags);
+
+	/* phy_set_mode() may sleep: same reason as in musb_gadget_start(). */
+	if (!musb->xceiv && musb->phy)
+		phy_set_mode(musb->phy, PHY_MODE_INVALID);
 
 	/*
 	 * FIXME we need to be able to register another

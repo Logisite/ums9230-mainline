@@ -2242,13 +2242,23 @@ static irqreturn_t ovt_tcm_isr(int irq, void *data)
 	}
 
 exit:
+	/*
+	 * The ATTN line idles low on this board.  When the chip answers
+	 * STATUS_IDLE/BUSY there is no report to dispatch, and returning
+	 * immediately re-triggers this level IRQ in a ~50k/s storm.
+	 * Back off only in that case; real reports and firmware
+	 * download responses are never delayed.  Threaded IRQ
+	 * (IRQF_ONESHOT), so sleeping here is safe.
+	 */
+	if (tcm_hcd->status_report_code == STATUS_IDLE ||
+	    tcm_hcd->status_report_code == STATUS_BUSY)
+		msleep(4);
 	return IRQ_HANDLED;
 }
 
 static int ovt_tcm_enable_irq(struct ovt_tcm_hcd *tcm_hcd, bool en, bool ns)
 {
 	int retval;
-	static bool irq_freed = true;
 
 	mutex_lock(&tcm_hcd->irq_en_mutex);
 
@@ -2266,7 +2276,7 @@ static int ovt_tcm_enable_irq(struct ovt_tcm_hcd *tcm_hcd, bool en, bool ns)
 			goto queue_polling_work;
 		}
 
-		if (irq_freed) {
+		if (tcm_hcd->irq_freed) {
 			unsigned long flags = IRQF_ONESHOT;
 
 			/* DT normally provides the trigger; default to level low */
@@ -2315,7 +2325,7 @@ queue_polling_work:
 				disable_irq(tcm_hcd->irq);
 				free_irq(tcm_hcd->irq, tcm_hcd);
 			}
-			irq_freed = !ns;
+			tcm_hcd->irq_freed = !ns;
 		}
 
 #ifdef FALL_BACK_ON_POLLING
@@ -3475,6 +3485,13 @@ static void ovt_tcm_helper_work(struct work_struct *work)
 
 	atomic_set(&helper->task, HELP_NONE);
 	complete(helper->helper_completion);
+	/*
+	 * Always wake the HDL waiters, not just after a successful reinit:
+	 * ovt_tcm_wait_resume_reinit() waits for this task to finish (see
+	 * there), and a failed identify/touch_reinit must not leave it to
+	 * time out needlessly.
+	 */
+	wake_up_interruptible(&tcm_hcd->hdl_wq);
 	return;
 }
 
@@ -3528,6 +3545,47 @@ static int ovt_tcm_do_suspend(struct ovt_tcm_hcd *tcm_hcd)
 	return 0;
 }
 
+/*
+ * Wait for a ROMBOOT download and the helper re-init that follows it.
+ *
+ * ovt_tcm_wait_hdl() alone is not enough: zeroflash_do_romboot_firmware_
+ * download() clears host_downloading before the controller's status report
+ * arrives, so right after a panel power cycle the chip's HDL handshake (and
+ * the helper re-init queued by it) can still be running while
+ * host_downloading already reads 0.
+ *
+ * in_hdl_mode cannot be used as the "done" signal either: it is managed by
+ * ovt_tcm_sensor_detection(), not by the identify() the helper calls, so
+ * after a ROMBOOT detection it stays set.  The end of the handshake is the
+ * helper finishing its last task (HELP_NONE) with the download flag clear;
+ * ovt_tcm_helper_work() wakes hdl_wq on every exit.
+ */
+#define KL4_RESUME_HDL_TIMEOUT_MS 10000
+static int ovt_tcm_wait_resume_reinit(struct ovt_tcm_hcd *tcm_hcd)
+{
+	int retval;
+
+	/* Let the ATTN ISR dispatch the controller's identify report and
+	 * queue the ROMBOOT HDL work before we sample the state. */
+	msleep(100);
+
+	retval = wait_event_interruptible_timeout(tcm_hcd->hdl_wq,
+			atomic_read(&tcm_hcd->helper.task) == HELP_NONE &&
+				!atomic_read(&tcm_hcd->host_downloading),
+			msecs_to_jiffies(KL4_RESUME_HDL_TIMEOUT_MS));
+	if (retval == 0) {
+		LOGE(tcm_hcd->pdev->dev.parent,
+				"Timed out waiting for resume re-init (helper=%d host_dl=%d)\n",
+				atomic_read(&tcm_hcd->helper.task),
+				atomic_read(&tcm_hcd->host_downloading));
+		atomic_set(&tcm_hcd->host_downloading, 0);
+		return -EIO;
+	}
+	if (retval < 0)
+		return retval;
+	return 0;
+}
+
 static int ovt_tcm_do_resume(struct ovt_tcm_hcd *tcm_hcd)
 {
 	int retval;
@@ -3541,9 +3599,20 @@ static int ovt_tcm_do_resume(struct ovt_tcm_hcd *tcm_hcd)
 	}
 	tcm_hcd->in_suspend = false;
 
+	LOGI(tcm_hcd->pdev->dev.parent,
+			"RESUME-TRACE entry: mode=0x%02x app=0x%02x hdl=%d host_dl=%d aod=%d wg=%d\n",
+			tcm_hcd->id_info.mode, tcm_hcd->app_status,
+			tcm_hcd->in_hdl_mode,
+			atomic_read(&tcm_hcd->host_downloading),
+			tcm_hcd->aod_enabled, tcm_hcd->wakeup_gesture_enabled);
+
 	if (tcm_hcd->in_hdl_mode) {
+		LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE branch: hdl wait\n");
 		tcm_hcd->enable_irq(tcm_hcd, true, NULL);
-		retval = ovt_tcm_wait_hdl(tcm_hcd);
+		retval = ovt_tcm_wait_resume_reinit(tcm_hcd);
+		LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE hdl wait ret=%d hdl=%d host_dl=%d\n",
+				retval, tcm_hcd->in_hdl_mode,
+				atomic_read(&tcm_hcd->host_downloading));
 		if (retval < 0) {
 			LOGE(tcm_hcd->pdev->dev.parent,
 					"Failed to wait for completion of host download\n");
@@ -3551,6 +3620,7 @@ static int ovt_tcm_do_resume(struct ovt_tcm_hcd *tcm_hcd)
 		}
 		goto mod_resume;
 	} else {
+		LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE branch: light path\n");
 		if ((!tcm_hcd->wakeup_gesture_enabled) && (!tcm_hcd->aod_enabled)) {
 			tcm_hcd->enable_irq(tcm_hcd, true, NULL);
         }
@@ -3586,11 +3656,45 @@ static int ovt_tcm_do_resume(struct ovt_tcm_hcd *tcm_hcd)
 	goto mod_resume;
 
 do_reset:
+	LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE branch: full reset\n");
 	retval = tcm_hcd->reset_n_reinit(tcm_hcd, false, true);
+	LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE reset_n_reinit ret=%d mode=0x%02x app=0x%02x hdl=%d host_dl=%d\n",
+			retval, tcm_hcd->id_info.mode, tcm_hcd->app_status,
+			tcm_hcd->in_hdl_mode,
+			atomic_read(&tcm_hcd->host_downloading));
 	if (retval < 0) {
 		LOGE(tcm_hcd->pdev->dev.parent,
 				"Failed to do reset and reinit\n");
 		goto exit;
+	}
+
+	/*
+	 * The display power sequence power-cycles the touch controller, so
+	 * after a panel blank it comes back in ROMBOOT and reset_n_reinit()
+	 * only *starts* the firmware + config download (the actual work runs
+	 * on the zeroflash workqueue and the helper thread re-initializes
+	 * the modules afterwards).  reset_n_reinit() cannot wait for it
+	 * itself: its in_hdl_mode check runs before identify() sets the
+	 * flag, and the helper needs reset_mutex which reset_n_reinit holds.
+	 *
+	 * Wait here instead.  ovt_tcm_wait_hdl() returns as soon as
+	 * host_downloading is cleared, and hdl_wq is woken at the end of the
+	 * helper reinit, so this also orders us after that reinit.  Without
+	 * the wait the first dynamic-config command races the download, the
+	 * chip answers STATUS_ERROR after its 5 s timeout, and touch stays
+	 * dead until the next power cycle.
+	 */
+	if (tcm_hcd->in_hdl_mode || atomic_read(&tcm_hcd->host_downloading)) {
+		LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE waiting for the download\n");
+		retval = ovt_tcm_wait_resume_reinit(tcm_hcd);
+		LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE download wait ret=%d hdl=%d host_dl=%d\n",
+				retval, tcm_hcd->in_hdl_mode,
+				atomic_read(&tcm_hcd->host_downloading));
+		if (retval < 0) {
+			LOGE(tcm_hcd->pdev->dev.parent,
+					"Failed to wait for resume download\n");
+			goto exit;
+		}
 	}
 
 	if (IS_NOT_FW_MODE(tcm_hcd->id_info.mode) ||
@@ -3625,8 +3729,13 @@ mod_resume:
 	retval = 0;
 
 exit:
+	LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE exit ret=%d\n", retval);
 	mutex_unlock(&tcm_hcd->suspend_resume_mutex);
-	touch_set_direction();
+	/* Only talk to the controller if the resume succeeded; a failed one
+	 * (e.g. no answer after the download) would just burn a 5 s command
+	 * timeout per DC write on a dead chip. */
+	if (retval == 0)
+		touch_set_direction();
 	return retval;
 }
 
@@ -3702,22 +3811,37 @@ static int ovt_tcm_pm_suspend(struct device *dev)
 
 static int ovt_tcm_pm_resume(struct device *dev)
 {
-	struct ovt_tcm_hcd *tcm_hcd = dev_get_drvdata(dev);
-
-	if (tcm_hcd->is_panel_follower)
-		return 0;
-
+	/*
+	 * Always queue the resume.  For a panel follower the panel's prepared
+	 * callback normally does this; doing it here too covers a system
+	 * resume where the display was never unprepared.  do_resume() is a
+	 * no-op when the controller is already active.
+	 */
 	return ovt_tcm_resume(dev);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(ovt_tcm_dev_pm_ops,
 		ovt_tcm_pm_suspend, ovt_tcm_pm_resume);
 
-/* Panel follower: replaces the downstream drm_panel / fb notifier */
+/* Panel follower: replaces the downstream drm_panel / fb notifier.
+ *
+ * Every display blank runs ovt_tcm_panel_unpreparing() -> ovt_tcm_suspend(),
+ * which disables the ATTN IRQ and puts the controller into deep sleep, so
+ * the same panel sequence must resume it or touch stays dead until reboot.
+ *
+ * Do not run touch resume (and the zeroflash ROMBOOT download it may
+ * trigger) synchronously here: the panel/DSI path is mid-prepare and a
+ * touch failure at that point (e.g. ROMBOOT cmd 0x45 timeout) can stall the
+ * system.  ovt_tcm_resume() only queues the slow work on
+ * speed_up_resume_workqueue, so use it - the controller is resumed right
+ * after the panel is up without blocking the panel callback.
+ */
 static int ovt_tcm_panel_prepared(struct drm_panel_follower *follower)
 {
 	struct ovt_tcm_hcd *tcm_hcd = container_of(follower,
 			struct ovt_tcm_hcd, panel_follower);
+
+	LOGD(tcm_hcd->pdev->dev.parent, "panel prepared: queueing touch resume\n");
 
 	return ovt_tcm_resume(&tcm_hcd->pdev->dev);
 }
@@ -3739,6 +3863,16 @@ static int ovt_tcm_panel_unpreparing(struct drm_panel_follower *follower)
 			return -EIO;
 		}
 	}
+
+	/*
+	 * Drop any resume still queued by panel_prepared(): if the display is
+	 * blanked again before that work ran, resuming the controller now
+	 * would leave it awake with the panel off.  cancel_work_sync() either
+	 * waits for a resume that is already running (the suspend below then
+	 * wins) or discards a queued one, so the final state is always
+	 * "suspended" for a powered-down panel.
+	 */
+	cancel_work_sync(&tcm_hcd->speed_up_work);
 
 	return ovt_tcm_suspend(&tcm_hcd->pdev->dev);
 }
@@ -3948,6 +4082,7 @@ static int ovt_tcm_probe(struct platform_device *pdev)
 	tcm_hcd->rd_chunk_size = RD_CHUNK_SIZE;
 	tcm_hcd->wr_chunk_size = WR_CHUNK_SIZE;
 	tcm_hcd->is_detected = false;
+	tcm_hcd->irq_freed = true;
 	tcm_hcd->wakeup_gesture_enabled = WAKEUP_GESTURE;
 	tcm_hcd->aod_enabled = AOD_GESTURE_SUPPORT;
 
@@ -4290,9 +4425,12 @@ static void ovt_tcm_teardown(struct platform_device *pdev)
 
 	touch_remove(tcm_hcd);
 
-	if (tcm_hcd->irq_enabled && tcm_hcd->irq > 0) {
-		disable_irq(tcm_hcd->irq);
+	if (tcm_hcd->irq > 0 && !tcm_hcd->irq_freed) {
+		if (tcm_hcd->irq_enabled)
+			disable_irq(tcm_hcd->irq);
 		free_irq(tcm_hcd->irq, tcm_hcd);
+		tcm_hcd->irq_freed = true;
+		tcm_hcd->irq_enabled = false;
 	}
 
 	cancel_delayed_work_sync(&tcm_hcd->polling_work);

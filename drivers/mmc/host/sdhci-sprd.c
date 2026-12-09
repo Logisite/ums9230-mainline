@@ -292,6 +292,7 @@ static void sdhci_sprd_enable_phy_dll(struct sdhci_host *host)
 static void sdhci_sprd_set_clock(struct sdhci_host *host, unsigned int clock)
 {
 	bool en = false, clk_changed = false;
+	struct sdhci_sprd_host *sh = TO_SPRD_HOST(host);
 
 	if (clock == 0) {
 		sdhci_writew(host, 0, SDHCI_CLOCK_CONTROL);
@@ -316,6 +317,13 @@ static void sdhci_sprd_set_clock(struct sdhci_host *host, unsigned int clock)
 	 */
 	if (clk_changed && clock > SDHCI_SPRD_PHY_DLL_CLK)
 		sdhci_sprd_enable_phy_dll(host);
+
+	pr_debug("MMCDBG clk idx=%d req=%u old=%u base=%lu clkctl=%04x pwr=%02x ps=%08x\n",
+	       host->mmc->index, clock, host->clock,
+	       (unsigned long)sh->base_rate,
+	       sdhci_readw(host, SDHCI_CLOCK_CONTROL),
+	       sdhci_readb(host, SDHCI_POWER_CONTROL),
+	       sdhci_readl(host, SDHCI_PRESENT_STATE));
 }
 
 static unsigned int sdhci_sprd_get_max_clock(struct sdhci_host *host)
@@ -438,6 +446,21 @@ static void sdhci_sprd_set_power(struct sdhci_host *host, unsigned char mode,
 		mmc_regulator_enable_vqmmc(mmc);
 		break;
 	}
+
+	/*
+	 * Also program the controller's bus-power/voltage bits.  The core calls
+	 * sdhci_set_power() only when ->set_power is absent, so a driver that
+	 * supplies ->set_power must do this itself; otherwise the host keeps
+	 * whatever state the bootloader left behind.  In fastboot mode the KL4
+	 * bootloader does not power the SD controller, which makes CMD0 hang.
+	 */
+	sdhci_set_power_noreg(host, mode, vdd);
+
+	pr_debug("MMCDBG pwr idx=%d mode=%u vdd=%04x clkctl=%04x pwr=%02x ps=%08x\n",
+	       host->mmc->index, mode, vdd,
+	       sdhci_readw(host, SDHCI_CLOCK_CONTROL),
+	       sdhci_readb(host, SDHCI_POWER_CONTROL),
+	       sdhci_readl(host, SDHCI_PRESENT_STATE));
 }
 
 static const struct sdhci_ops sdhci_sprd_ops = {
@@ -886,6 +909,9 @@ static int sdhci_sprd_probe(struct platform_device *pdev)
 	ret = __sdhci_add_host(host);
 	if (ret)
 		goto err_cleanup_host;
+
+	if (host->mmc->index == 0 || host->mmc->index == 1)
+		sdhci_dumpregs(host);
 
 	pm_runtime_put_autosuspend(&pdev->dev);
 

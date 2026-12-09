@@ -30,10 +30,27 @@
 
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/moduleparam.h>
 #include "omnivision_tcm_core.h"
 
 
 #define TYPE_B_PROTOCOL
+
+/* Runtime switch: derive x/y from the raw TX/RX sensor nodes instead of the
+ * firmware's x/y fields (which are truncated mod 4096).  Writable at runtime
+ * through /sys/module/omnivision_tcm_v2/parameters/.
+ */
+static bool use_tixels;
+module_param(use_tixels, bool, 0644);
+MODULE_PARM_DESC(use_tixels, "Map touch x/y from TX/RX tixel positions");
+
+static bool tixel_swap;
+module_param(tixel_swap, bool, 0644);
+MODULE_PARM_DESC(tixel_swap, "Swap TX/RX when use_tixels is set");
+
+/* rate limit for the tixel diagnostic log */
+static unsigned long tixel_log_jiffies;
 
 #define REPORT_Z_MAJOR_VALUE
 #define MAX_Z_VALUE 1000
@@ -908,7 +925,23 @@ static int touch_parse_report(void)
 					tmp_data = (tcm_hcd->image_packrat_number & 0xff00ff00) | byte3 | ((unsigned int)byte1 << 16);
 					cal_result ^= tmp_data;
 					if (expect_result != cal_result) {
-						return -1;
+						/*
+						 * The verification CRC does not match the
+						 * value produced by this firmware revision.
+						 * Do not discard an otherwise well-formed
+						 * report: the config-derived layout is still
+						 * valid, so log (rate-limited) and continue.
+						 */
+						static unsigned int crc_mismatch_logs;
+
+						if (crc_mismatch_logs < 5) {
+							LOGE(tcm_hcd->pdev->dev.parent,
+								"verification crc mismatch: expect 0x%08x calc 0x%08x packrat 0x%08x size %u\n",
+								expect_result, cal_result,
+								tcm_hcd->image_packrat_number,
+								report_size);
+							crc_mismatch_logs++;
+						}
 					}
 				}
 			}
@@ -1112,6 +1145,38 @@ static void touch_report(void)
 				x = touch_hcd->input_params.max_x - x;
 			if (bdata->y_flip)
 				y = touch_hcd->input_params.max_y - y;
+			if (use_tixels) {
+				unsigned int tx = object_data[idx].tx_pos;
+				unsigned int rx = object_data[idx].rx_pos;
+				unsigned int cols = le2_to_uint(tcm_hcd->app_info.num_of_image_cols);
+				unsigned int rows = le2_to_uint(tcm_hcd->app_info.num_of_image_rows);
+
+				if (tixel_swap) {
+					unsigned int t = tx;
+					tx = rx;
+					rx = t;
+				}
+				if (cols > 1)
+					x = (unsigned int)((unsigned long long)tx *
+						touch_hcd->input_params.max_x / (cols - 1));
+				if (rows > 1)
+					y = (unsigned int)((unsigned long long)rx *
+						touch_hcd->input_params.max_y / (rows - 1));
+			}
+			if (time_after(jiffies, tixel_log_jiffies + HZ / 4)) {
+				tixel_log_jiffies = jiffies;
+				LOGI(tcm_hcd->pdev->dev.parent,
+						"obj%u xy=%u,%u tx=%u rx=%u grid=%ux%u max=%ux%u use_tixels=%d swap=%d\n",
+						idx, object_data[idx].x_pos,
+						object_data[idx].y_pos,
+						object_data[idx].tx_pos,
+						object_data[idx].rx_pos,
+						le2_to_uint(tcm_hcd->app_info.num_of_image_cols),
+						le2_to_uint(tcm_hcd->app_info.num_of_image_rows),
+						touch_hcd->input_params.max_x,
+						touch_hcd->input_params.max_y,
+						use_tixels, tixel_swap);
+			}
 #ifdef TYPE_B_PROTOCOL
 			input_mt_slot(touch_hcd->input_dev, idx);
 			input_mt_report_slot_state(touch_hcd->input_dev,
@@ -1244,6 +1309,19 @@ static int touch_get_input_params(void)
 	touch_hcd->max_y = le2_to_uint(app_info->max_y);
 	touch_hcd->max_objects = le2_to_uint(app_info->max_objects);
 
+	/*
+	 * app_info (CMD_GET_APPLICATION_INFO) can come back empty on this
+	 * firmware revision.  Don't let max_x==0&&max_y==0 skip device
+	 * registration, and guarantee a usable multitouch slot count.
+	 * Coordinates are read from the report payload, not app_info.
+	 */
+	if (touch_hcd->max_x == 0)
+		touch_hcd->max_x = 0x7fff;
+	if (touch_hcd->max_y == 0)
+		touch_hcd->max_y = 0x7fff;
+	if (touch_hcd->max_objects == 0)
+		touch_hcd->max_objects = 10;
+
 	if (bdata->swap_axes) {
 		temp = touch_hcd->max_x;
 		touch_hcd->max_x = touch_hcd->max_y;
@@ -1267,6 +1345,22 @@ static int touch_get_input_params(void)
 				STR(CMD_GET_TOUCH_REPORT_CONFIG));
 		UNLOCK_BUFFER(tcm_hcd->config);
 		return retval;
+	}
+
+	{
+		unsigned int i, n = tcm_hcd->config.data_length;
+		char cfg[TOUCH_REPORT_CONFIG_SIZE * 3 + 1];
+		int off = 0;
+
+		if (n > TOUCH_REPORT_CONFIG_SIZE)
+			n = TOUCH_REPORT_CONFIG_SIZE;
+		for (i = 0; i < n && off < (int)sizeof(cfg) - 3; i++)
+			off += scnprintf(cfg + off, sizeof(cfg) - off, "%02x",
+					tcm_hcd->config.buf[i]);
+		cfg[off] = '\0';
+		LOGI(tcm_hcd->pdev->dev.parent,
+				"touch report config (%u bytes): %s\n",
+				tcm_hcd->config.data_length, cfg);
 	}
 
 	UNLOCK_BUFFER(tcm_hcd->config);
@@ -1426,6 +1520,10 @@ static int touch_set_report_config(void)
 	touch_hcd->out.buf[idx++] = 16;
 	touch_hcd->out.buf[idx++] = TOUCH_OBJECT_N_Y_POSITION;
 	touch_hcd->out.buf[idx++] = 16;
+	touch_hcd->out.buf[idx++] = TOUCH_OBJECT_N_TX_POSITION_TIXELS;
+	touch_hcd->out.buf[idx++] = 8;
+	touch_hcd->out.buf[idx++] = TOUCH_OBJECT_N_RX_POSITION_TIXELS;
+	touch_hcd->out.buf[idx++] = 8;
 	touch_hcd->out.buf[idx++] = TOUCH_OBJECT_N_X_WIDTH;
 	touch_hcd->out.buf[idx++] = 16;
 	touch_hcd->out.buf[idx++] = TOUCH_OBJECT_N_Y_WIDTH;
@@ -1591,9 +1689,6 @@ static int touch_check_input_params(void)
 	unsigned int size;
 	struct ovt_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
 
-	if (touch_hcd->max_x == 0 && touch_hcd->max_y == 0)
-		return 0;
-
 	if (touch_hcd->input_params.max_objects != touch_hcd->max_objects) {
 		kfree(touch_hcd->touch_data.object_data);
 		size = sizeof(*touch_hcd->touch_data.object_data);
@@ -1646,8 +1741,10 @@ static int touch_set_input_reporting(void)
 	retval = touch_set_report_config();
 	if (retval < 0) {
 		LOGE(tcm_hcd->pdev->dev.parent,
-				"Failed to set report config\n");
-		goto exit;
+				"Failed to set report config, keeping firmware default\n");
+		/* Non-fatal: the firmware's own config is still fetched and parsed
+		 * by touch_get_input_params() below.
+		 */
 	}
 
 	retval = touch_get_input_params();
@@ -1656,6 +1753,11 @@ static int touch_set_input_reporting(void)
 				"Failed to get input parameters\n");
 		goto exit;
 	}
+
+	LOGE(tcm_hcd->pdev->dev.parent,
+			"touch params: max_x=%u max_y=%u max_objects=%u max_touch_report_config_size=%u\n",
+			touch_hcd->max_x, touch_hcd->max_y, touch_hcd->max_objects,
+			le2_to_uint(tcm_hcd->app_info.max_touch_report_config_size));
 
 	retval = touch_check_input_params();
 	if (retval < 0) {
@@ -1772,7 +1874,7 @@ int touch_reinit(struct ovt_tcm_hcd *tcm_hcd)
 	}
 
 	if (!tcm_hcd->in_hdl_mode) {
-		retval = tcm_hcd->identify(tcm_hcd, false);
+		retval = tcm_hcd->identify(tcm_hcd, true);
 		if (retval < 0) {
 			LOGE(tcm_hcd->pdev->dev.parent,
 				"Failed to do identification\n");

@@ -205,6 +205,8 @@ struct zeroflash_hcd {
 #endif
 	struct work_struct config_work;
 	struct workqueue_struct *workqueue;
+	struct work_struct romboot_work;
+	struct workqueue_struct *romboot_workqueue;
 	struct kobject *sysfs_dir;
 	struct rmi_addr f35_addr;
 	struct image_info image_info;
@@ -214,7 +216,8 @@ struct zeroflash_hcd {
 	struct ovt_tcm_hcd *tcm_hcd;
 };
 
-static void zeroflash_do_romboot_firmware_download(void);
+static int zeroflash_do_romboot_firmware_download(void);
+static void zeroflash_romboot_work(struct work_struct *work);
 
 DECLARE_COMPLETION(zeroflash_remove_complete);
 
@@ -695,6 +698,13 @@ static void zeroflash_download_config(void)
 
 	fw_status = &zeroflash_hcd->fw_status;
 
+	LOGI(tcm_hcd->pdev->dev.parent,
+			"RESUME-TRACE zeroflash_download_config: host_dl=%d app=%d disp=%d open=%d has_open=%d\n",
+			atomic_read(&tcm_hcd->host_downloading),
+			fw_status->need_app_config, fw_status->need_disp_config,
+			fw_status->need_open_short_config,
+			zeroflash_hcd->has_open_short_config);
+
 	if (!fw_status->need_app_config && !fw_status->need_disp_config
 			&& !(fw_status->need_open_short_config
 			&& zeroflash_hcd->has_open_short_config)
@@ -1064,6 +1074,8 @@ static void zeroflash_download_config_work(struct work_struct *work)
 	struct ovt_tcm_hcd *tcm_hcd = zeroflash_hcd->tcm_hcd;
 	const struct ovt_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
 
+	LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE config_work start\n");
+
 	retval = zeroflash_get_fw_image();
 	if (retval < 0) {
 		LOGE(tcm_hcd->pdev->dev.parent,
@@ -1327,7 +1339,7 @@ exit:
 	return;
 }
 
-static void zeroflash_do_romboot_firmware_download(void)
+static int zeroflash_do_romboot_firmware_download(void)
 {
 	int retval;
 	unsigned char *resp_buf = NULL;
@@ -1336,7 +1348,6 @@ static void zeroflash_do_romboot_firmware_download(void)
 	unsigned int data_size_blocks;
 	unsigned int image_size;
 	struct ovt_tcm_hcd *tcm_hcd = zeroflash_hcd->tcm_hcd;
-	const struct ovt_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
 
 	LOGN(tcm_hcd->pdev->dev.parent,
 			"Prepare ROMBOOT firmware download\n");
@@ -1361,7 +1372,7 @@ static void zeroflash_do_romboot_firmware_download(void)
 	if (tcm_hcd->id_info.mode != MODE_ROMBOOTLOADER) {
 		LOGE(tcm_hcd->pdev->dev.parent,
 				"Not in romboot mode\n");
-		atomic_set(&tcm_hcd->host_downloading, 0);
+		retval = -ENODEV;
 		goto exit;
 	}
 
@@ -1423,12 +1434,8 @@ static void zeroflash_do_romboot_firmware_download(void)
 		LOGE(tcm_hcd->pdev->dev.parent,
 				"Failed to write command ROMBOOT DOWNLOAD");
 		UNLOCK_BUFFER(zeroflash_hcd->out);
-		if (tcm_hcd->status_report_code != REPORT_IDENTIFY) {
-			ovt_tcm_hw_reset_line(bdata, true);
-			msleep(5);
-			ovt_tcm_hw_reset_line(bdata, false);
-		msleep(5);
-		}
+		retval = -ENODEV;
+		/* Do not pulse reset or retry; leave the controller untouched. */
 		goto exit;
 	}
 	UNLOCK_BUFFER(zeroflash_hcd->out);
@@ -1437,22 +1444,31 @@ static void zeroflash_do_romboot_firmware_download(void)
 	if (retval < 0) {
 		LOGE(tcm_hcd->pdev->dev.parent,
 				"Failed to switch to bootloader");
-		if (tcm_hcd->status_report_code != REPORT_IDENTIFY) {
-			ovt_tcm_hw_reset_line(bdata, true);
-			msleep(5);
-			ovt_tcm_hw_reset_line(bdata, false);
-		msleep(5);
-		}
+		retval = -ENODEV;
+		/* Do not pulse reset or retry; leave the controller untouched. */
 		goto exit;
 	}
 
 exit:
-
+	/*
+	 * Do NOT clear host_downloading here.  The handshake is not over: the
+	 * controller's status report (zeroflash_syncbox -> zeroflash_download_
+	 * config) still has to run, and it is gated on this flag - clearing it
+	 * early made a warm re-init skip the config/reinit step and leave the
+	 * chip in HOSTDOWNLOAD mode.  zeroflash_download_config() clears it
+	 * when the handshake is actually done; ovt_tcm_wait_hdl() has its own
+	 * timeout as the safety net if no report ever arrives.
+	 */
 	pm_relax(&tcm_hcd->pdev->dev);
 
 	kfree(resp_buf);
 
-	return;
+	return retval;
+}
+
+static void zeroflash_romboot_work(struct work_struct *work)
+{
+	(void)zeroflash_do_romboot_firmware_download();
 }
 
 static int zeroflash_init(struct ovt_tcm_hcd *tcm_hcd)
@@ -1482,8 +1498,12 @@ static int zeroflash_init(struct ovt_tcm_hcd *tcm_hcd)
 
 	zeroflash_hcd->workqueue =
 			create_singlethread_workqueue("ovt_tcm_zeroflash");
+	zeroflash_hcd->romboot_workqueue =
+			create_singlethread_workqueue("ovt_tcm_zeroflash_romboot");
 	INIT_WORK(&zeroflash_hcd->config_work,
 			zeroflash_download_config_work);
+	INIT_WORK(&zeroflash_hcd->romboot_work,
+			zeroflash_romboot_work);
 
 	if (ENABLE_SYS_ZEROFLASH == false)
 		goto init_finished;
@@ -1514,7 +1534,9 @@ init_finished:
 			zeroflash_do_f35_firmware_download();
 			break;
 		case TYPE_ROMBOOT:
-			zeroflash_do_romboot_firmware_download();
+			/* Do not call CMD_ROMBOOT_DOWNLOAD while mod_pool.mutex is held. */
+			queue_work(zeroflash_hcd->romboot_workqueue,
+					&zeroflash_hcd->romboot_work);
 			break;
 		default:
 			LOGE(tcm_hcd->pdev->dev.parent,
@@ -1545,7 +1567,10 @@ static int zeroflash_remove(struct ovt_tcm_hcd *tcm_hcd)
 	}
 
 
+	cancel_work_sync(&zeroflash_hcd->romboot_work);
 	cancel_work_sync(&zeroflash_hcd->config_work);
+	flush_workqueue(zeroflash_hcd->romboot_workqueue);
+	destroy_workqueue(zeroflash_hcd->romboot_workqueue);
 	flush_workqueue(zeroflash_hcd->workqueue);
 	destroy_workqueue(zeroflash_hcd->workqueue);
 
@@ -1578,6 +1603,9 @@ static int zeroflash_syncbox(struct ovt_tcm_hcd *tcm_hcd)
 	if (!zeroflash_hcd)
 		return 0;
 
+	LOGI(tcm_hcd->pdev->dev.parent, "RESUME-TRACE syncbox report id=0x%02x\n",
+			tcm_hcd->report.id);
+
 	switch (tcm_hcd->report.id) {
 	case REPORT_STATUS:
 		fw_status = (unsigned char *)&zeroflash_hcd->fw_status;
@@ -1599,7 +1627,9 @@ static int zeroflash_syncbox(struct ovt_tcm_hcd *tcm_hcd)
 		zeroflash_do_f35_firmware_download();
 		break;
 	case REPORT_HDL_ROMBOOT:
-		zeroflash_do_romboot_firmware_download();
+		/* Do not call CMD_ROMBOOT_DOWNLOAD while mod_pool.mutex is held. */
+		queue_work(zeroflash_hcd->romboot_workqueue,
+				&zeroflash_hcd->romboot_work);
 		break;
 
 	default:
