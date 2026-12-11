@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reset.h>
 
 #define I2C_CTL			0x00
 #define I2C_ADDR_CFG		0x04
@@ -83,6 +84,7 @@ struct sprd_i2c {
 	void __iomem *base;
 	struct i2c_msg *msg;
 	struct clk *clk;
+	struct clk *clk_i2c;
 	u32 src_clk;
 	u32 bus_freq;
 	struct completion complete;
@@ -477,6 +479,8 @@ static int sprd_i2c_clk_init(struct sprd_i2c *i2c_dev)
 				     "i2c%d can't get the enable clock\n",
 				     i2c_dev->adap.nr);
 
+	i2c_dev->clk_i2c = clk_i2c;
+
 	return 0;
 }
 
@@ -484,6 +488,7 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct sprd_i2c *i2c_dev;
+	struct reset_control *rst;
 	u32 prop;
 	int ret;
 
@@ -528,11 +533,37 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Some buses (e.g. ums9230 i2c4) are held in reset by default and
+	 * the bootloader may not have deasserted them (RAM-boot/fastboot
+	 * path): MMIO then reads back 0xff and transfers silently corrupt.
+	 */
+	rst = devm_reset_control_get_optional(dev, "i2c_rst");
+	if (IS_ERR(rst))
+		return PTR_ERR(rst);
+	if (rst) {
+		ret = reset_control_deassert(rst);
+		if (ret)
+			return ret;
+	}
+
 	platform_set_drvdata(pdev, i2c_dev);
 
 	ret = clk_prepare_enable(i2c_dev->clk);
 	if (ret)
 		return ret;
+
+	/* The "i2c" functional clock must be enabled as well: gating only
+	 * the APB "enable" clock leaves the controller FSM dead (registers
+	 * accessible, transfers complete with 0xff data).  Bootloaders
+	 * that pre-enable it (clk_ignore_unused) mask this bug.
+	 */
+	if (i2c_dev->clk_i2c) {
+		ret = clk_prepare_enable(i2c_dev->clk_i2c);
+		if (ret) {
+			clk_disable_unprepare(i2c_dev->clk);
+			return ret;
+		}
+	}
 
 	sprd_i2c_enable(i2c_dev);
 
@@ -566,6 +597,8 @@ static int sprd_i2c_probe(struct platform_device *pdev)
 err_rpm_put:
 	pm_runtime_put_noidle(i2c_dev->dev);
 	pm_runtime_disable(i2c_dev->dev);
+	if (i2c_dev->clk_i2c)
+		clk_disable_unprepare(i2c_dev->clk_i2c);
 	clk_disable_unprepare(i2c_dev->clk);
 	return ret;
 }
@@ -581,8 +614,11 @@ static void sprd_i2c_remove(struct platform_device *pdev)
 
 	i2c_del_adapter(&i2c_dev->adap);
 
-	if (ret >= 0)
+	if (ret >= 0) {
+		if (i2c_dev->clk_i2c)
+			clk_disable_unprepare(i2c_dev->clk_i2c);
 		clk_disable_unprepare(i2c_dev->clk);
+	}
 
 	pm_runtime_put_noidle(i2c_dev->dev);
 	pm_runtime_disable(i2c_dev->dev);
@@ -608,6 +644,8 @@ static int __maybe_unused sprd_i2c_runtime_suspend(struct device *dev)
 {
 	struct sprd_i2c *i2c_dev = dev_get_drvdata(dev);
 
+	if (i2c_dev->clk_i2c)
+		clk_disable_unprepare(i2c_dev->clk_i2c);
 	clk_disable_unprepare(i2c_dev->clk);
 
 	return 0;
@@ -618,9 +656,18 @@ static int __maybe_unused sprd_i2c_runtime_resume(struct device *dev)
 	struct sprd_i2c *i2c_dev = dev_get_drvdata(dev);
 	int ret;
 
+	if (i2c_dev->clk_i2c) {
+		ret = clk_prepare_enable(i2c_dev->clk_i2c);
+		if (ret)
+			return ret;
+	}
+
 	ret = clk_prepare_enable(i2c_dev->clk);
-	if (ret)
+	if (ret) {
+		if (i2c_dev->clk_i2c)
+			clk_disable_unprepare(i2c_dev->clk_i2c);
 		return ret;
+	}
 
 	sprd_i2c_enable(i2c_dev);
 
