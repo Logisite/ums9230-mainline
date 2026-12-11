@@ -268,6 +268,12 @@ struct sc27xx_pd_variant_data {
 	u32 arm_clk_en0;
 	u32 rtc_clk_en0;
 	u32 xtl_wait_ctrl0;
+	/* bit positions of the calibration fields inside the raw efuse
+	 * words (values from the vendor BSP sc27xx_pd driver)
+	 */
+	u32 efuse_rc_shift;
+	u32 efuse_ref_shift;
+	u32 efuse_delta_shift;
 };
 
 static const struct sc27xx_pd_variant_data sc2730_data = {
@@ -276,6 +282,9 @@ static const struct sc27xx_pd_variant_data sc2730_data = {
 	.arm_clk_en0 = SC27XX_ARM_CLK_EN0,
 	.rtc_clk_en0 = SC27XX_RTC_CLK_EN0,
 	.xtl_wait_ctrl0 = SC27XX_XTL_WAIT_CTRL0,
+	.efuse_rc_shift = 9,
+	.efuse_ref_shift = 12,
+	.efuse_delta_shift = 7,
 };
 
 static const struct sc27xx_pd_variant_data ump9620_data = {
@@ -284,6 +293,9 @@ static const struct sc27xx_pd_variant_data ump9620_data = {
 	.arm_clk_en0 = UMP9620_ARM_CLK_EN0,
 	.rtc_clk_en0 = UMP9620_RTC_CLK_EN0,
 	.xtl_wait_ctrl0 = UMP9620_XTL_WAIT_CTRL0,
+	.efuse_rc_shift = 5,
+	.efuse_ref_shift = 6,
+	.efuse_delta_shift = 9,
 };
 
 struct sc27xx_pd {
@@ -871,8 +883,8 @@ static int sc27xx_pd_read_message(struct sc27xx_pd *pd, struct pd_message *msg)
 
 static int sc27xx_pd_rc_ref_cal(struct sc27xx_pd *pd)
 {
-	u32 vol = pd->rc_cal;
-	u32 pd_ref = pd->ref_cal;
+	u32 vol = (pd->rc_cal >> pd->var_data->efuse_rc_shift) & 0x7f;
+	u32 pd_ref = (pd->ref_cal >> pd->var_data->efuse_ref_shift) & 0x7;
 	u32 val = 0;
 	u32 cfg2_bit7, cfg0_vth = 0, cfg0_vtl = 0, typec_ibis = 0;
 	u32 cfg0, cfg2, cfg0_mask, cfg2_mask = 0;
@@ -1017,7 +1029,7 @@ static int sc27xx_pd_get_clk_mode(struct sc27xx_pd *pd)
 
 static int sc27xx_pd_delta_cal(struct sc27xx_pd *pd)
 {
-	u32 delta = pd->delta_cal;
+	u32 delta = (pd->delta_cal >> pd->var_data->efuse_delta_shift) & 0x7f;
 	u32 vol, vref_sel = 0, ref_cal = 0;
 	u32 cfg1, cfg1_mask;
 
@@ -1520,10 +1532,16 @@ static int sc27xx_pd_cal(struct sc27xx_pd *pd)
 	if (ret)
 		return ret;
 
-	ret = regmap_write(pd->regmap, pd->typec_base + SC27XX_TYPEC_RTRIM,
-			   cc1_cal | (cc2_cal << 5));
-	if (ret)
-		return ret;
+	/* SC2730 has no CC trim usage in the vendor driver (RTRIM left at
+	 * reset defaults); only program it for variants that use cc cells
+	 * with extracted fields.
+	 */
+	if (pd->var_data->id != PMIC_SC2730) {
+		ret = regmap_write(pd->regmap, pd->typec_base + SC27XX_TYPEC_RTRIM,
+				   cc1_cal | (cc2_cal << 5));
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -1627,7 +1645,10 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 			regulator_disable(pd->vbus);
 	}
 
-	pd->vconn = devm_regulator_get_exclusive(pd->dev, "vconn");
+	/* vconn is optional (sink-only setups may not provide it, e.g.
+	 * KL4); exclusive get fails with dummy supplies instead of -ENODEV.
+	 */
+	pd->vconn = devm_regulator_get_optional(pd->dev, "vconn");
 	if (IS_ERR(pd->vconn)) {
 		ret = PTR_ERR(pd->vconn);
 		if (ret != -ENODEV) {
@@ -1665,7 +1686,8 @@ static int sc27xx_pd_probe(struct platform_device *pdev)
 
 	pd->tcpm_port = tcpm_register_port(pd->dev, &pd->tcpc);
 	if (IS_ERR(pd->tcpm_port)) {
-		dev_err(pd->dev, "failed to register tcpm port\n");
+		dev_err(pd->dev, "failed to register tcpm port: %ld\n",
+			PTR_ERR(pd->tcpm_port));
 		return PTR_ERR(pd->tcpm_port);
 	}
 
