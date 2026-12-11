@@ -3,6 +3,7 @@
 // Copyright (C) 2020 Texas Instruments Incorporated - http://www.ti.com/
 
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -204,6 +205,8 @@ enum bq256xx_id {
 	BQ25618,
 	BQ25619,
 	BQ25611D,
+	SGM41516,
+	SC76930,
 };
 
 /**
@@ -238,6 +241,7 @@ struct bq256xx_device {
 
 	struct usb_phy *usb2_phy;
 	struct usb_phy *usb3_phy;
+	struct gpio_desc *chg_en_gpio;
 	struct notifier_block usb_nb;
 	struct work_struct usb_work;
 	unsigned long usb_event;
@@ -399,6 +403,42 @@ static const struct reg_default bq2560x_reg_defs[] = {
 	{BQ256XX_CHARGER_CONTROL_3, 0x4c},
 };
 
+/* SGM41516 (SG Micro) register reset values (datasheet Dec 2023).
+ * Bit-compatible with BQ25601; only CONTROL_2 OVP default and the
+ * PART_INFORMATION value (PN=1100, SGMPART=1 -> 0x64) differ.
+ */
+static const struct reg_default sgm41516_reg_defs[] = {
+	{BQ256XX_INPUT_CURRENT_LIMIT, 0x17},
+	{BQ256XX_CHARGER_CONTROL_0, 0x1a},
+	{BQ256XX_CHARGE_CURRENT_LIMIT, 0xa2},
+	{BQ256XX_PRECHG_AND_TERM_CURR_LIM, 0x22},
+	{BQ256XX_BATTERY_VOLTAGE_LIMIT, 0x58},
+	{BQ256XX_CHARGER_CONTROL_1, 0x9f},
+	{BQ256XX_CHARGER_CONTROL_2, 0xe6},
+	{BQ256XX_CHARGER_CONTROL_3, 0x4c},
+	{BQ256XX_PART_INFORMATION, 0x64},
+};
+
+/* SC76930 (Southchip): no public datasheet; register map identified
+ * empirically on KL4 hardware (Tecno POP 9).  Layout follows BQ25601
+ * (same addresses/encodings for IINDPM, ICHG, IPRECHG/ITERM, VBATREG,
+ * VINDPM, status/fault) except CHG_CONFIG is REG01 bit3.  Defaults
+ * below are the Android-programmed state observed on the chip (the
+ * IC keeps its configuration across reboots), which also seeds the
+ * regmap cache correctly for this always-powered device.
+ */
+static const struct reg_default sc76930_reg_defs[] = {
+	{BQ256XX_INPUT_CURRENT_LIMIT, 0x2b},
+	{BQ256XX_CHARGER_CONTROL_0, 0x48},
+	{BQ256XX_CHARGE_CURRENT_LIMIT, 0x88},
+	{BQ256XX_PRECHG_AND_TERM_CURR_LIM, 0x20},
+	{BQ256XX_BATTERY_VOLTAGE_LIMIT, 0x80},
+	{BQ256XX_CHARGER_CONTROL_1, 0x90},
+	{BQ256XX_CHARGER_CONTROL_2, 0x00},
+	{BQ256XX_CHARGER_CONTROL_3, 0x06},
+	{BQ256XX_PART_INFORMATION, 0x00},
+};
+
 static const struct reg_default bq25611d_reg_defs[] = {
 	{BQ256XX_INPUT_CURRENT_LIMIT, 0x17},
 	{BQ256XX_CHARGER_CONTROL_0, 0x1a},
@@ -456,6 +496,7 @@ static int bq256xx_get_state(struct bq256xx_device *bq,
 
 static int bq256xx_set_charge_type(struct bq256xx_device *bq, int type)
 {
+	unsigned int mask = BQ256XX_CHG_CONFIG_MASK;
 	int chg_config = 0;
 
 	switch (type) {
@@ -470,9 +511,12 @@ static int bq256xx_set_charge_type(struct bq256xx_device *bq, int type)
 		return -EINVAL;
 	}
 
+	/* SC76930 (BQ25601-style clone) puts CHG_CONFIG on REG01 bit3. */
+	if (bq->chip_info->model_id == SC76930)
+		mask = BIT(3);
+
 	return regmap_update_bits(bq->regmap, BQ256XX_CHARGER_CONTROL_0,
-				BQ256XX_CHG_CONFIG_MASK,
-				(chg_config ? 1 : 0) << BQ256XX_CHG_CONFIG_BIT_SHIFT);
+				mask, chg_config ? mask : 0);
 }
 
 static int bq256xx_get_ichg_curr(struct bq256xx_device *bq)
@@ -953,6 +997,38 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
 			return ret;
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR: {
+		unsigned int mask = BQ256XX_CHG_CONFIG_MASK;
+
+		/* Conservation mode: clearing CHG_CONFIG stops charging
+		 * while the battery stays connected and can still supplement
+		 * the adapter via the NVDC power path (laptop-style bypass).
+		 * FORCE_DISCHARGE is not supported: this family has no input
+		 * disconnect control to force battery-only discharge.
+		 */
+		if (bq->chip_info->model_id == SC76930)
+			mask = BIT(3);
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			ret = regmap_update_bits(bq->regmap,
+						 BQ256XX_CHARGER_CONTROL_0,
+						 mask, mask);
+			break;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE:
+			ret = regmap_update_bits(bq->regmap,
+						 BQ256XX_CHARGER_CONTROL_0,
+						 mask, 0);
+			break;
+		default:
+			ret = -EINVAL;
+			break;
+		}
+		if (ret)
+			return ret;
+		break;
+	}
+
 	default:
 		break;
 	}
@@ -1107,6 +1183,24 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
 		}
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR: {
+		unsigned int ctrl0;
+		unsigned int mask = BQ256XX_CHG_CONFIG_MASK;
+
+		if (bq->chip_info->model_id == SC76930)
+			mask = BIT(3);
+		ret = regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0,
+				  &ctrl0);
+		if (ret)
+			return ret;
+		if (ctrl0 & mask)
+			val->intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		else
+			val->intval =
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		break;
+	}
+
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = BQ256XX_MANUFACTURER;
 		break;
@@ -1217,6 +1311,7 @@ static enum power_supply_property bq256xx_power_supply_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static enum power_supply_property bq256xx_battery_props[] = {
@@ -1236,6 +1331,7 @@ static int bq256xx_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
 	default:
 		return false;
@@ -1250,6 +1346,9 @@ static const struct power_supply_desc bq256xx_power_supply_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_ACA) |
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE_AWAKE),
 	.properties = bq256xx_power_supply_props,
 	.num_properties = ARRAY_SIZE(bq256xx_power_supply_props),
 	.get_property = bq256xx_get_charger_property,
@@ -1286,6 +1385,28 @@ static const struct regmap_config bq25600_regmap_config = {
 	.max_register = BQ256XX_PART_INFORMATION,
 	.reg_defaults	= bq2560x_reg_defs,
 	.num_reg_defaults = ARRAY_SIZE(bq2560x_reg_defs),
+	.cache_type = REGCACHE_FLAT,
+	.volatile_reg = bq256xx_is_volatile_reg,
+};
+
+static const struct regmap_config sc76930_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+
+	.max_register = BQ256XX_PART_INFORMATION,
+	.reg_defaults	= sc76930_reg_defs,
+	.num_reg_defaults = ARRAY_SIZE(sc76930_reg_defs),
+	.cache_type = REGCACHE_FLAT,
+	.volatile_reg = bq256xx_is_volatile_reg,
+};
+
+static const struct regmap_config sgm41516_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+
+	.max_register = BQ256XX_PART_INFORMATION,
+	.reg_defaults	= sgm41516_reg_defs,
+	.num_reg_defaults = ARRAY_SIZE(sgm41516_reg_defs),
 	.cache_type = REGCACHE_FLAT,
 	.volatile_reg = bq256xx_is_volatile_reg,
 };
@@ -1536,6 +1657,84 @@ static const struct bq256xx_chip_info bq256xx_chip_info_tbl[] = {
 
 		.has_usb_detect = false,
 	},
+
+	/* SGM41516 is register-compatible with BQ25601 (same register map,
+	 * ICHG/IINDPM/IPRECHG/ITERM/VINDPM encodings and VBUS_STAT codes per
+	 * SG Micro datasheet).  One quirk: VREG code 15 is a special 4352mV
+	 * step instead of the linear 4336mV, so get_chrg_volt readback is
+	 * 16mV low at exactly that code; setting is exact.  Reuse BQ25601
+	 * accessors with the SGM41516 regmap defaults.
+	 */
+	[SGM41516] = {
+		.model_id = SGM41516,
+		.bq256xx_regmap_config = &sgm41516_regmap_config,
+		.bq256xx_get_ichg = bq256xx_get_ichg_curr,
+		.bq256xx_get_iindpm = bq256xx_get_input_curr_lim,
+		.bq256xx_get_vbatreg = bq2560x_get_chrg_volt,
+		.bq256xx_get_iterm = bq256xx_get_term_curr,
+		.bq256xx_get_iprechg = bq256xx_get_prechrg_curr,
+		.bq256xx_get_vindpm = bq256xx_get_input_volt_lim,
+
+		.bq256xx_set_ichg = bq256xx_set_ichg_curr,
+		.bq256xx_set_iindpm = bq256xx_set_input_curr_lim,
+		.bq256xx_set_vbatreg = bq2560x_set_chrg_volt,
+		.bq256xx_set_iterm = bq256xx_set_term_curr,
+		.bq256xx_set_iprechg = bq256xx_set_prechrg_curr,
+		.bq256xx_set_vindpm = bq256xx_set_input_volt_lim,
+		.bq256xx_set_charge_type = bq256xx_set_charge_type,
+		.bq256xx_set_ts_ignore = NULL,
+
+		.bq256xx_def_ichg = BQ2560X_ICHG_DEF_uA,
+		.bq256xx_def_iindpm = BQ256XX_IINDPM_DEF_uA,
+		.bq256xx_def_vbatreg = BQ2560X_VBATREG_DEF_uV,
+		.bq256xx_def_iterm = BQ256XX_ITERM_DEF_uA,
+		.bq256xx_def_iprechg = BQ256XX_IPRECHG_DEF_uA,
+		.bq256xx_def_vindpm = BQ256XX_VINDPM_DEF_uV,
+
+		.bq256xx_max_ichg = BQ256XX_ICHG_MAX_uA,
+		.bq256xx_max_vbatreg = BQ2560X_VBATREG_MAX_uV,
+
+		.has_usb_detect = false,
+	},
+
+	/* SC76930 (Southchip): BQ25601-compatible register map (empirically
+	 * verified on KL4 hardware: same addresses/encodings for IINDPM,
+	 * ICHG, IPRECHG/ITERM, VBATREG, VINDPM, status/fault) except
+	 * CHG_CONFIG is REG01 bit3 (handled in set_charge_type and the
+	 * charge_behaviour property).  def_vbatreg matches the KL4 battery
+	 * (4400mV max from simple-battery node).
+	 */
+	[SC76930] = {
+		.model_id = SC76930,
+		.bq256xx_regmap_config = &sc76930_regmap_config,
+		.bq256xx_get_ichg = bq256xx_get_ichg_curr,
+		.bq256xx_get_iindpm = bq256xx_get_input_curr_lim,
+		.bq256xx_get_vbatreg = bq2560x_get_chrg_volt,
+		.bq256xx_get_iterm = bq256xx_get_term_curr,
+		.bq256xx_get_iprechg = bq256xx_get_prechrg_curr,
+		.bq256xx_get_vindpm = bq256xx_get_input_volt_lim,
+
+		.bq256xx_set_ichg = bq256xx_set_ichg_curr,
+		.bq256xx_set_iindpm = bq256xx_set_input_curr_lim,
+		.bq256xx_set_vbatreg = bq2560x_set_chrg_volt,
+		.bq256xx_set_iterm = bq256xx_set_term_curr,
+		.bq256xx_set_iprechg = bq256xx_set_prechrg_curr,
+		.bq256xx_set_vindpm = bq256xx_set_input_volt_lim,
+		.bq256xx_set_charge_type = bq256xx_set_charge_type,
+		.bq256xx_set_ts_ignore = NULL,
+
+		.bq256xx_def_ichg = BQ2560X_ICHG_DEF_uA,
+		.bq256xx_def_iindpm = BQ256XX_IINDPM_DEF_uA,
+		.bq256xx_def_vbatreg = 4400000,
+		.bq256xx_def_iterm = BQ256XX_ITERM_DEF_uA,
+		.bq256xx_def_iprechg = BQ256XX_IPRECHG_DEF_uA,
+		.bq256xx_def_vindpm = BQ256XX_VINDPM_DEF_uV,
+
+		.bq256xx_max_ichg = BQ256XX_ICHG_MAX_uA,
+		.bq256xx_max_vbatreg = BQ2560X_VBATREG_MAX_uV,
+
+		.has_usb_detect = false,
+	},
 };
 
 static int bq256xx_power_supply_init(struct bq256xx_device *bq,
@@ -1548,6 +1747,13 @@ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
 		dev_err(dev, "power supply register charger failed\n");
 		return PTR_ERR(bq->charger);
 	}
+
+	/* The stub battery psy (max-values only) confuses userspace (UPower
+	 * shows 0%) when a real fuel gauge exists in the system.  Skip it
+	 * for SC76930, which always pairs with the SC27xx FGU.
+	 */
+	if (bq->chip_info->model_id == SC76930)
+		return 0;
 
 	bq->battery = devm_power_supply_register(bq->dev,
 						      &bq256xx_battery_desc,
@@ -1761,6 +1967,20 @@ static int bq256xx_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, bq);
 
+	/* Optional charge-enable GPIO (e.g. SC76930 chg-enable pin on KL4):
+	 * assert it so the charger accepts configuration and charging.
+	 * SC76930's /CE-style pin is active-low (drive low to enable);
+	 * other chips using this hook are expected to be active-high.
+	 */
+	if (bq->chip_info->model_id == SC76930)
+		bq->chg_en_gpio = devm_gpiod_get_optional(dev, "charge-enable",
+							  GPIOD_OUT_LOW);
+	else
+		bq->chg_en_gpio = devm_gpiod_get_optional(dev, "charge-enable",
+							  GPIOD_OUT_HIGH);
+	if (IS_ERR(bq->chg_en_gpio))
+		return PTR_ERR(bq->chg_en_gpio);
+
 	ret = bq256xx_parse_dt(bq, &psy_cfg, dev);
 	if (ret) {
 		dev_err(dev, "Failed to read device tree properties%d\n", ret);
@@ -1825,6 +2045,8 @@ static const struct i2c_device_id bq256xx_i2c_ids[] = {
 	{ .name = "bq25611d", .driver_data = (kernel_ulong_t)&bq256xx_chip_info_tbl[BQ25611D] },
 	{ .name = "bq25618", .driver_data = (kernel_ulong_t)&bq256xx_chip_info_tbl[BQ25618] },
 	{ .name = "bq25619", .driver_data = (kernel_ulong_t)&bq256xx_chip_info_tbl[BQ25619] },
+	{ .name = "sgm41516", .driver_data = (kernel_ulong_t)&bq256xx_chip_info_tbl[SGM41516] },
+	{ .name = "sc76930", .driver_data = (kernel_ulong_t)&bq256xx_chip_info_tbl[SC76930] },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, bq256xx_i2c_ids);
@@ -1837,6 +2059,8 @@ static const struct of_device_id bq256xx_of_match[] = {
 	{ .compatible = "ti,bq25611d", .data = &bq256xx_chip_info_tbl[BQ25611D] },
 	{ .compatible = "ti,bq25618", .data = &bq256xx_chip_info_tbl[BQ25618] },
 	{ .compatible = "ti,bq25619", .data = &bq256xx_chip_info_tbl[BQ25619] },
+	{ .compatible = "sgm,sgm41516", .data = &bq256xx_chip_info_tbl[SGM41516] },
+	{ .compatible = "sc,sc76930", .data = &bq256xx_chip_info_tbl[SC76930] },
 	{}
 };
 MODULE_DEVICE_TABLE(of, bq256xx_of_match);
