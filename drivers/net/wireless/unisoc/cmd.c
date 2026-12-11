@@ -819,19 +819,53 @@ int sc23xx_cmd_set_regdom(struct sc23xx_dev *sdev)
 	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
 }
 
+/* CRC-16, reflected polynomial 0x8408, init 0xFFFF, no final XOR.
+ * Matches Unisoc's sprdwl CRC16() used for CMD_DOWNLOAD_INI payloads:
+ * firmware reports LENGTH_ERROR when the 2-byte CRC tail is missing.
+ */
+static const u16 sc23xx_crc16_table[] = {
+	0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00,
+	0x2800, 0xE401, 0xA001, 0x6C00, 0x7800, 0xB401,
+	0x5000, 0x9C01, 0x8801, 0x4400,
+};
+
+static u16 sc23xx_crc16(const u8 *buf, u16 len)
+{
+	u16 crc = 0xFFFF;
+	u16 i;
+	u8 ch;
+
+	for (i = 0; i < len; i++) {
+		ch = *buf++;
+		crc = sc23xx_crc16_table[(ch ^ crc) & 15] ^ (crc >> 4);
+		crc = sc23xx_crc16_table[((ch >> 4) ^ crc) & 15] ^ (crc >> 4);
+	}
+	return crc;
+}
+
 int sc23xx_download_config_section(struct sc23xx_dev *sdev, u32 section,
 				   const void *data, u16 size)
 {
 	struct sk_buff *skb;
+	u16 crc;
+	int ret;
 
-	skb = sc23xx_cmd_alloc_skb(CMD_DOWNLOAD_INI, 4 + size, 0);
+	/* payload: section id (4) + data + CRC16 (2) */
+	skb = sc23xx_cmd_alloc_skb(CMD_DOWNLOAD_INI, 4 + size + 2, 0);
 	if (!skb)
 		return -ENOMEM;
 
 	*(__le32 *)skb_put(skb, 4) = cpu_to_le32(section);
 	skb_put_data(skb, data, size);
+	crc = sc23xx_crc16(data, size);
+	*(__le16 *)skb_put(skb, 2) = cpu_to_le16(crc);
 
-	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
+	ret = sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
+	if (ret)
+		wiphy_err(sdev->wiphy,
+			  "download config section %u (%u bytes) failed: %d\n",
+			  section, size, ret);
+	return ret;
 }
 
 int sc23xx_get_fw_info(struct sc23xx_dev *sdev)
