@@ -142,6 +142,7 @@ static const char * const sc27xx_charger_supply_name[] = {
 	"sc2720_charger",
 	"sc2721_charger",
 	"sc2723_charger",
+	"bq256xx-charger",
 };
 
 static int sc27xx_fgu_adc_to_current(struct sc27xx_fgu_data *data, s64 adc)
